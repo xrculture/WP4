@@ -102,13 +102,13 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         _logger = Log.Logger.ForContext<ArCoreService>();
 
         // Default server URL for 3D reconstruction.
-        //_3DReconstructionServerUrl = "http://xrculture.rdf.bg:30026/";
+        _3DReconstructionServerUrl = "http://xrculture.rdf.bg:30026/";
 
         // For local testing, use a debug server URL. Make sure to replace it with your actual server URL in production.
         // Use ipconfig to determine host IPv4 address
         // For Android Device use 3DReconstruction => appsettings.Development.json => "Url": "http://0.0.0.0:5260"
         // For Android Emulator, use "http://10.0.2.2:5260" to access the host machine's localhost.
-        _3DReconstructionServerUrl = "http://192.168.1.41:5260/";
+        //_3DReconstructionServerUrl = "http://192.168.1.41:5260/";
 
         LogDeviceInfo();
         LogMemoryUsage();
