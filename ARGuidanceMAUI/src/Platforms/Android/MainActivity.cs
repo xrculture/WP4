@@ -10,6 +10,47 @@ namespace ARGuidanceMAUI.Platforms.Android
         ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density)]
     public class MainActivity : MauiAppCompatActivity
     {
+        // TaskCompletionSource to handle the result of the save dialog
+        private const int CreateModelDocumentRequest = 48129;
+        private TaskCompletionSource<global::Android.Net.Uri?>? _modelDocumentCompletion;
+
+        public Task<global::Android.Net.Uri?> CreateModelDocumentAsync(string fileName, string mimeType)
+        {
+            if (_modelDocumentCompletion != null)
+                throw new InvalidOperationException("A save dialog is already open.");
+
+            var completion = new TaskCompletionSource<global::Android.Net.Uri?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _modelDocumentCompletion = completion;
+            try
+            {
+                using var intent = new Intent(Intent.ActionCreateDocument);
+                intent.AddCategory(Intent.CategoryOpenable);
+                intent.SetType(mimeType);
+                intent.PutExtra(Intent.ExtraTitle, fileName);
+                StartActivityForResult(intent, CreateModelDocumentRequest);
+            }
+            catch
+            {
+                _modelDocumentCompletion = null;
+                throw;
+            }
+            return completion.Task;
+        }
+
+        protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
+        {
+            base.OnActivityResult(requestCode, resultCode, data);
+            if (requestCode == CreateModelDocumentRequest && _modelDocumentCompletion != null)
+            {
+                var completion = _modelDocumentCompletion;
+                _modelDocumentCompletion = null;
+                if (resultCode == Result.Ok && data?.Data == null)
+                    completion.TrySetException(new IOException("The save dialog did not return a file."));
+                else
+                    completion.TrySetResult(resultCode == Result.Ok ? data?.Data : null);
+            }
+        }
+
         protected override void OnCreate(Bundle? savedInstanceState)
         {
             base.OnCreate(savedInstanceState);
@@ -143,6 +184,8 @@ namespace ARGuidanceMAUI.Platforms.Android
 
         protected override void OnDestroy()
         {
+            _modelDocumentCompletion?.TrySetException(new InvalidOperationException("The save dialog was interrupted."));
+            _modelDocumentCompletion = null;
             try
             {
                 var serviceIntent = new Intent(this, typeof(ArCaptureService));

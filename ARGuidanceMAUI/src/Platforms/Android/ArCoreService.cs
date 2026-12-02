@@ -569,7 +569,7 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         }
         else if (action == "Download Model" && !string.IsNullOrEmpty(project.DownloadUrl))
         {
-            await Launcher.OpenAsync(new Uri(project.DownloadUrl));
+            await DownloadModelAsync(project);
         }
         else if (action == "Check Status")
         {
@@ -588,6 +588,176 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
                 await DeleteProjectAsync(project);
             }
         }
+    }
+
+    private async Task DownloadModelAsync(ProjectInfo project)
+    {
+        var tempPath = System.IO.Path.Combine(FileSystem.CacheDirectory, $"model-{Guid.NewGuid():N}.tmp");
+        global::Android.App.ProgressDialog? progressDialog = null;
+        var savingStarted = false;
+        try
+        {
+            var settings = await LoadServerSettingsAsync();
+            var serverUri = new Uri(settings.ServerUrl);
+            if (!Uri.TryCreate(project.DownloadUrl, UriKind.Absolute, out var downloadUri) ||
+                !IsSameOrigin(serverUri, downloadUri) || !string.IsNullOrEmpty(downloadUri.UserInfo))
+            {
+                throw new InvalidOperationException("The model download URL does not belong to the configured server. Check the server settings and refresh the project status.");
+            }
+
+            var cookies = new CookieContainer();
+            using var loginHandler = new HttpClientHandler { UseCookies = true, CookieContainer = cookies };
+            using var loginClient = new HttpClient(loginHandler);
+            loginClient.DefaultRequestHeaders.Add("X-XRCulture-Client", "AR Guidance");
+            if (!await LoginWithSavedSettingsAsync(loginClient, settings)) return;
+
+            progressDialog = await MainThread.InvokeOnMainThreadAsync(() =>
+            {
+                var activity = Platform.CurrentActivity ?? throw new InvalidOperationException("No current activity is available.");
+                return global::Android.App.ProgressDialog.Show(activity, "Download Model", "Downloading model...", true, false);
+            });
+
+            using var downloadHandler = new HttpClientHandler { UseCookies = true, CookieContainer = cookies, AllowAutoRedirect = false };
+            using var client = new HttpClient(downloadHandler) { Timeout = TimeSpan.FromMinutes(60) };
+            using var downloadTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(60));
+            client.DefaultRequestHeaders.Add("X-XRCulture-Client", "AR Guidance");
+            using var response = await GetModelResponseAsync(client, serverUri, downloadUri, downloadTimeout.Token);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                throw new HttpRequestException($"The server returned HTTP {(int)response.StatusCode} for the model download.");
+            }
+
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The server returned an HTML page instead of a model file. Check your login and project status.");
+            }
+
+            var fileName = GetModelFileName(response, project.Name, downloadUri);
+            await using (var input = await response.Content.ReadAsStreamAsync(downloadTimeout.Token))
+            await using (var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                await input.CopyToAsync(output, downloadTimeout.Token);
+            }
+
+            var length = new FileInfo(tempPath).Length;
+            if (length == 0 || (response.Content.Headers.ContentLength is long expectedLength && length != expectedLength))
+            {
+                throw new IOException("The downloaded model is empty or incomplete.");
+            }
+
+            await MainThread.InvokeOnMainThreadAsync(() =>
+            {
+                progressDialog?.Dismiss();
+                progressDialog?.Dispose();
+                progressDialog = null;
+            });
+
+            var destination = await MainThread.InvokeOnMainThreadAsync(() =>
+            {
+                var activity = Platform.CurrentActivity as MainActivity
+                    ?? throw new InvalidOperationException("The main activity is not available.");
+                return activity.CreateModelDocumentAsync(fileName, mediaType ?? "application/octet-stream");
+            });
+            if (destination == null) return;
+
+            var resolver = _ctx.ContentResolver ?? throw new InvalidOperationException("Content resolver not available.");
+            savingStarted = true;
+            await using (var input = File.OpenRead(tempPath))
+            await using (var output = resolver.OpenOutputStream(destination, "wt")
+                ?? throw new IOException("Could not open the selected file for writing."))
+            {
+                await input.CopyToAsync(output);
+            }
+
+            await ShowMessageAsync("Download Model", "The model was saved to the selected location.");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Error downloading model.");
+            await MainThread.InvokeOnMainThreadAsync(() =>
+            {
+                progressDialog?.Dismiss();
+                progressDialog?.Dispose();
+                progressDialog = null;
+            });
+            var saveWarning = savingStarted ? " The selected file may be incomplete." : string.Empty;
+            await ShowMessageAsync("Download Model", $"Download failed: {ex.Message}{saveWarning}");
+        }
+        finally
+        {
+            await MainThread.InvokeOnMainThreadAsync(() =>
+            {
+                progressDialog?.Dismiss();
+                progressDialog?.Dispose();
+            });
+            try
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+            catch (IOException ex)
+            {
+                _logger.Warning(ex, "Could not delete the temporary model download.");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                _logger.Warning(ex, "Could not delete the temporary model download.");
+            }
+        }
+    }
+
+    private static bool IsSameOrigin(Uri serverUri, Uri targetUri)
+    {
+        return (serverUri.Scheme == Uri.UriSchemeHttp || serverUri.Scheme == Uri.UriSchemeHttps)
+            && string.Equals(serverUri.Scheme, targetUri.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(serverUri.Host, targetUri.Host, StringComparison.OrdinalIgnoreCase)
+            && serverUri.Port == targetUri.Port;
+    }
+
+    private static async Task<HttpResponseMessage> GetModelResponseAsync(HttpClient client, Uri serverUri, Uri downloadUri, CancellationToken cancellationToken)
+    {
+        var currentUri = downloadUri;
+        for (var redirects = 0; redirects <= 5; redirects++)
+        {
+            if (currentUri.AbsolutePath.Contains("/Account/Login", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The server redirected the download to its login page.");
+
+            var response = await client.GetAsync(currentUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if ((int)response.StatusCode < 300 || (int)response.StatusCode >= 400) return response;
+
+            var location = response.Headers.Location;
+            response.Dispose();
+            if (location == null || redirects == 5)
+                throw new HttpRequestException("The server returned an invalid or excessive download redirect.");
+
+            currentUri = new Uri(currentUri, location);
+            if (!IsSameOrigin(serverUri, currentUri) || !string.IsNullOrEmpty(currentUri.UserInfo))
+                throw new InvalidOperationException("The server redirected the download to a different origin.");
+        }
+
+        throw new HttpRequestException("The server returned too many download redirects.");
+    }
+
+    private static string GetModelFileName(HttpResponseMessage response, string projectName, Uri downloadUri)
+    {
+        var disposition = response.Content.Headers.ContentDisposition;
+        var name = (disposition?.FileNameStar ?? disposition?.FileName)?.Trim('"');
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            var urlName = Uri.UnescapeDataString(downloadUri.Segments.LastOrDefault() ?? string.Empty);
+            name = System.IO.Path.HasExtension(urlName) ? urlName : null;
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            var extension = string.Equals(response.Content.Headers.ContentType?.MediaType, "application/zip", StringComparison.OrdinalIgnoreCase)
+                ? ".zip" : ".bin";
+            name = projectName + extension;
+        }
+
+        name = new string(name.Select(c => c == '/' || c == '\\' || char.IsControl(c) ? '_' : c).ToArray()).Trim();
+        if (string.IsNullOrEmpty(name) || name == "." || name == "..") return "model.bin";
+        return name;
     }
 
     private async Task AddCaptures(ProjectInfo project)
