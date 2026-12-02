@@ -20,8 +20,10 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Serilog;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Xml;
 using ArFrame = Google.AR.Core.Frame;
@@ -84,6 +86,8 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
 
     // Server configuration
     private string _3DReconstructionServerUrl;
+    private const string ServerSettingsKey = "server_settings";
+    private sealed record ServerSettings(string ServerUrl, string Username, string Password);
 
     // Logger
     private readonly Serilog.ILogger _logger;
@@ -96,8 +100,16 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
     {
         _ctx = global::Android.App.Application.Context!;
         _logger = Log.Logger.ForContext<ArCoreService>();
-        _3DReconstructionServerUrl = "http://xrculture.rdf.bg:30026/";
-        
+
+        // Default server URL for 3D reconstruction.
+        //_3DReconstructionServerUrl = "http://xrculture.rdf.bg:30026/";
+
+        // For local testing, use a debug server URL. Make sure to replace it with your actual server URL in production.
+        // Use ipconfig to determine host IPv4 address
+        // For Android Device use 3DReconstruction => appsettings.Development.json => "Url": "http://0.0.0.0:5260"
+        // For Android Emulator, use "http://10.0.2.2:5260" to access the host machine's localhost.
+        _3DReconstructionServerUrl = "http://192.168.1.41:5260/";
+
         LogDeviceInfo();
         LogMemoryUsage();
         LogBatteryAndThermalInfo();
@@ -125,7 +137,7 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         {
             try
             {
-                var actions = new List<string>() { "New Project", "Projects", "Server URL", "Share Log" };
+                var actions = new List<string>() { "New Project", "Projects", "Server", "Share Log" };
                 var action = await Application.Current.MainPage.DisplayActionSheetAsync(
                     $"Options",
                     "Cancel",
@@ -142,7 +154,7 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
                 {
                     await ShowProjectsUI();
                 }
-                else if (action == "Server URL")
+                else if (action == "Server")
                 {
                     await ShowServerUI();
                 }
@@ -205,44 +217,115 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
     {
         try
         {
-            if (Application.Current?.MainPage != null)
+            var page = Application.Current?.MainPage;
+            if (page == null) return;
+
+            var settings = await LoadServerSettingsAsync();
+            var serverUrl = await page.DisplayPromptAsync(
+                "Server", "Enter server URL:", initialValue: settings.ServerUrl,
+                accept: "Next", cancel: "Cancel", placeholder: "https://example.com", maxLength: 200);
+            if (serverUrl == null) return;
+
+            serverUrl = serverUrl.Trim();
+            if (!IsValidHttpUrl(serverUrl))
             {
-                var serverUrl = LoadServerUrlFromSettings();
-                serverUrl = await Application.Current.MainPage.DisplayPromptAsync(
-                    "Server URL",
-                    "Enter server URL:",
-                    initialValue: serverUrl,
-                    accept: "OK",
-                    cancel: "Cancel",
-                    placeholder: "https://example.com",
-                    maxLength: 200
-                );
-
-                if (string.IsNullOrEmpty(serverUrl) || (serverUrl == "Cancel"))
-                {
-                    return;
-                }
-
-                if (IsValidHttpUrl(serverUrl))
-                {
-                    SaveServerUrlToSettings(serverUrl);
-                }
-                else 
-                { 
-                    await ShowMessageAsync("Invalid URL", "Please enter a valid HTTP or HTTPS URL."); 
-                }
+                await ShowMessageAsync("Invalid URL", "Please enter a valid HTTP or HTTPS URL without a query, fragment, or embedded credentials.");
+                return;
             }
+
+            //#todo: HTTPS should be enforced in production. For now, we allow HTTP for testing purposes.
+            //if (new Uri(serverUrl).Scheme == Uri.UriSchemeHttp &&
+            //    !await page.DisplayAlertAsync("Unencrypted connection", "HTTP sends your username and password without encryption. Continue?", "Continue", "Cancel"))
+            //{
+            //    return;
+            //}
+
+            var username = await page.DisplayPromptAsync(
+                "Server", "Enter username:", initialValue: settings.Username,
+                accept: "Next", cancel: "Cancel", placeholder: "Username", maxLength: 200);
+            if (username == null) return;
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                await ShowMessageAsync("Invalid username", "Please enter a username.");
+                return;
+            }
+
+            var sameServer = string.Equals(serverUrl.TrimEnd('/'), settings.ServerUrl.TrimEnd('/'), StringComparison.Ordinal);
+            var password = await ShowPasswordPromptAsync(sameServer ? settings.Password : string.Empty);
+            if (password == null) return;
+            if (string.IsNullOrEmpty(password))
+            {
+                await ShowMessageAsync("Invalid password", "Please enter a password.");
+                return;
+            }
+
+            var updatedSettings = new ServerSettings(serverUrl.TrimEnd('/') + "/", username, password);
+            await SecureStorage.Default.SetAsync(ServerSettingsKey, JsonConvert.SerializeObject(updatedSettings));
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Error setting up server.");
+            await ShowMessageAsync("Server settings", "Could not load or save server settings. Please try again.");
         }
     }
 
-    private bool IsValidHttpUrl(string url)
+    private static Task<string?> ShowPasswordPromptAsync(string password)
     {
-        return !string.IsNullOrEmpty(url) && Uri.TryCreate(url, UriKind.Absolute, out Uri? uriResult)
-            && (uriResult.Scheme == Uri.UriSchemeHttp || uriResult.Scheme == Uri.UriSchemeHttps);
+        var activity = Platform.CurrentActivity ?? throw new InvalidOperationException("No current activity is available.");
+        var input = new global::Android.Widget.EditText(activity)
+        {
+            InputType = global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationPassword,
+            Text = password,
+            Hint = "Password"
+        };
+        var completion = new TaskCompletionSource<string?>();
+        var dialog = new global::Android.App.AlertDialog.Builder(activity)
+            .SetTitle("Server password")
+            .SetView(input)
+            .SetPositiveButton("OK", (_, _) => completion.TrySetResult(input.Text ?? string.Empty))
+            .SetNegativeButton("Cancel", (_, _) => completion.TrySetResult(null))
+            .Create();
+        dialog.DismissEvent += (_, _) => completion.TrySetResult(null);
+        dialog.Show();
+        return completion.Task;
+    }
+
+    private static bool IsValidHttpUrl(string url)
+    {
+        return Uri.TryCreate(url, UriKind.Absolute, out Uri? uriResult)
+            && (uriResult.Scheme == Uri.UriSchemeHttp || uriResult.Scheme == Uri.UriSchemeHttps)
+            && string.IsNullOrEmpty(uriResult.UserInfo)
+            && string.IsNullOrEmpty(uriResult.Query)
+            && string.IsNullOrEmpty(uriResult.Fragment);
+    }
+
+    private async Task<ServerSettings> LoadServerSettingsAsync()
+    {
+        var json = await SecureStorage.Default.GetAsync(ServerSettingsKey);
+        if (json == null)
+        {
+            return new ServerSettings(LoadServerUrlFromSettings(), string.Empty, string.Empty);
+        }
+
+        return JsonConvert.DeserializeObject<ServerSettings>(json)
+            ?? throw new InvalidOperationException("Saved server settings are invalid.");
+    }
+
+    private async Task<bool> LoginWithSavedSettingsAsync(HttpClient client, ServerSettings settings)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Username) || string.IsNullOrEmpty(settings.Password))
+        {
+            await ShowMessageAsync("Server settings", "Set the server username and password in Options > Server.");
+            return false;
+        }
+
+        if (!await LoginAsync(client, settings.ServerUrl, settings.Username, settings.Password))
+        {
+            await ShowMessageAsync("Error", "Login failed. Check the server username and password.");
+            return false;
+        }
+
+        return true;
     }
 
     private string LoadServerUrlFromSettings()
@@ -275,33 +358,6 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         }
 
         return _3DReconstructionServerUrl;
-    }
-
-    private string SaveServerUrlToSettings(string serverUrl)
-    {
-        try
-        {
-            var settingsDir = System.IO.Path.Combine(FileSystem.AppDataDirectory, "settings");
-            if (!Directory.Exists(settingsDir))
-            {
-                Directory.CreateDirectory(settingsDir);
-            }
-
-            var settingsFile = System.IO.Path.Combine(settingsDir, "appsettings.xml");
-            StringBuilder settingsXML = new();
-            settingsXML.Append("<AppSettings>");
-            settingsXML.Append("<ServerUrl><![CDATA[");
-            settingsXML.Append(serverUrl);
-            settingsXML.Append("]]></ServerUrl>");
-            settingsXML.Append("</AppSettings>");
-            File.WriteAllText(settingsFile, settingsXML.ToString());
-        }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "Error saving server URL to settings.");
-        }
-
-        return serverUrl;
     }
 
     public async Task ShareLogAsync()
@@ -699,8 +755,6 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
 
     private async Task<string?> Create3DModelTask(string model, string zipFilePath)
     {
-        var url = $"{_3DReconstructionServerUrl}TaskManager?handler=Create3DModel";
-
         string create3DModelRequest =
             @"<Create3DModelRequest>
                     <Model>%MODEL%</Model>
@@ -709,67 +763,73 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
 
         try
         {
+            var settings = await LoadServerSettingsAsync();
+            var url = $"{settings.ServerUrl}TaskManager?handler=Create3DModel";
             create3DModelRequest = create3DModelRequest.
                 Replace("%MODEL%", model).
                 Replace("%WORKFLOW%", "openMVG-openMVS");
 
-            using (var handler = new HttpClientHandler())
+            var cookies = new CookieContainer();
+            using var handler = new HttpClientHandler
             {
-                handler.ServerCertificateCustomValidationCallback = (sender, cert, chain, sslPolicyErrors) => { return true; };
+                UseCookies = true,
+                CookieContainer = cookies
+            };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(60) };
+            client.DefaultRequestHeaders.Add("X-XRCulture-Client", "AR Guidance");
 
-                using (var client = new HttpClient(handler))
+            if (!await LoginWithSavedSettingsAsync(client, settings))
+            {
+                return null;
+            }
+
+            using (var form = new MultipartFormDataContent())
+            {
+                form.Add(new StringContent(create3DModelRequest, System.Text.Encoding.UTF8, "application/xml"), "request", "request.xml");
+
+                using (var fileStream = File.OpenRead(zipFilePath))
                 {
-                    client.Timeout = TimeSpan.FromMinutes(60);
-
-                    using (var form = new MultipartFormDataContent())
+                    if (fileStream == null || fileStream.Length == 0)
                     {
-                        form.Add(new StringContent(create3DModelRequest, System.Text.Encoding.UTF8, "application/xml"), "request", "request.xml");
-
-                        using (var fileStream = File.OpenRead(zipFilePath))
-                        {
-                            if (fileStream == null || fileStream.Length == 0)
-                            {
-                                await ShowMessageAsync("Error", "File stream is null or empty. Please check the file path.");
-                                return null;
-                            }
-
-                            var fileContent = new StreamContent(fileStream);
-                            fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
-                            form.Add(fileContent, "file", "model.zip");
-
-                            var response = await RetryPostAsync(client, url, form);
-                            if (response == null)
-                            {
-                                await ShowMessageAsync("Error", "No response from server.");
-                                return null;
-                            }
-
-                            string responseString = await response.Content.ReadAsStringAsync();
-                            Console.WriteLine(responseString);
-
-                            var xmlDoc = new XmlDocument();
-                            xmlDoc.LoadXml(responseString);
-
-                            var status = xmlDoc.SelectSingleNode("//Status")?.InnerText;
-                            if (status?.Trim() != "200")
-                            {
-                                var message = xmlDoc.SelectSingleNode("//Message")?.InnerText;
-                                await ShowMessageAsync("Error", $"Server returned error status: '{status}'. Message: '{message}'.");
-                                return null;
-                            }
-
-                            var taskId = xmlDoc.SelectSingleNode("//Parameters/TaskId")?.InnerText;
-                            if (string.IsNullOrEmpty(taskId))
-                            {
-                                await ShowMessageAsync("Error", "Server did not return a 'TaskId'.");
-                                return null;
-                            }
-
-                            await ShowMessageAsync("3D Model Creation", $"Task created successfully. Task ID: {taskId}");
-
-                            return taskId;
-                        }
+                        await ShowMessageAsync("Error", "File stream is null or empty. Please check the file path.");
+                        return null;
                     }
+
+                    var fileContent = new StreamContent(fileStream);
+                    fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
+                    form.Add(fileContent, "file", "model.zip");
+
+                    var response = await RetryPostAsync(client, url, form);
+                    if (response == null)
+                    {
+                        await ShowMessageAsync("Error", "No response from server.");
+                        return null;
+                    }
+
+                    string responseString = await response.Content.ReadAsStringAsync();
+                    Console.WriteLine(responseString);
+
+                    var xmlDoc = new XmlDocument();
+                    xmlDoc.LoadXml(responseString);
+
+                    var status = xmlDoc.SelectSingleNode("//Status")?.InnerText;
+                    if (status?.Trim() != "200")
+                    {
+                        var message = xmlDoc.SelectSingleNode("//Message")?.InnerText;
+                        await ShowMessageAsync("Error", $"Server returned error status: '{status}'. Message: '{message}'.");
+                        return null;
+                    }
+
+                    var taskId = xmlDoc.SelectSingleNode("//Parameters/TaskId")?.InnerText;
+                    if (string.IsNullOrEmpty(taskId))
+                    {
+                        await ShowMessageAsync("Error", "Server did not return a 'TaskId'.");
+                        return null;
+                    }
+
+                    await ShowMessageAsync("3D Model Creation", $"Task created successfully. Task ID: {taskId}");
+
+                    return taskId;
                 }
             }
         }
@@ -927,10 +987,8 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
                 response = await client.PostAsync(url, content);
                 return response;
             }
-            catch (HttpRequestException ex)
+            catch (HttpRequestException)
             {
-                _logger.Warning(ex, $"HTTP request failed on attempt {retryCount + 1}. Retrying...");
-
                 retryCount++;
                 if (retryCount >= maxRetries)
                     throw;
@@ -941,6 +999,34 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         }
 
         return response;
+    }
+
+    private static async Task<bool> LoginAsync(HttpClient client, string baseUrl, string userName, string password)
+    {
+        var loginUrl = new Uri(new Uri(baseUrl), "Account/Login");
+
+        // GET the form to obtain the anti-forgery token (and its cookie)
+        var html = await client.GetStringAsync(loginUrl);
+        var match = Regex.Match(html, "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"");
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        var form = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["LoginInput.Username"] = userName,
+            ["LoginInput.Password"] = password,
+            ["LoginInput.RememberMe"] = "false",
+            ["__RequestVerificationToken"] = match.Groups[1].Value
+        });
+
+        var response = await client.PostAsync(loginUrl, form);
+
+        // Success redirects (handled automatically) to "/" and the auth cookie is stored in the container.
+        // A failed login re-renders the login page.
+        return response.IsSuccessStatusCode
+            && !response.RequestMessage!.RequestUri!.AbsolutePath.Contains("/Account/Login", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<List<global::Android.Net.Uri>> GetProjectImagesAsync(string projectFolderPath)
@@ -1004,13 +1090,17 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         {
             _logger.Information("Checking model status...");
 
-            using (var handler = new HttpClientHandler())
-            {
-                handler.ServerCertificateCustomValidationCallback = (sender, cert, chain, sslPolicyErrors) => { return true; };
+            var settings = await LoadServerSettingsAsync();
+            var serverUrl = settings.ServerUrl;
 
+            using (var handler = new HttpClientHandler { UseCookies = true, CookieContainer = new CookieContainer() })
+            {
                 using (var client = new HttpClient(handler))
                 {
-                    var taskStatusUrl = $"{_3DReconstructionServerUrl}TaskManager?handler=TaskStatus&taskId={project.TaskId}";
+                    client.DefaultRequestHeaders.Add("X-XRCulture-Client", "AR Guidance");
+                    if (!await LoginWithSavedSettingsAsync(client, settings)) return;
+
+                    var taskStatusUrl = $"{serverUrl}TaskManager?handler=TaskStatus&taskId={project.TaskId}";
                     var response = await client.GetAsync(taskStatusUrl.ToString());
                     var responseString = await response.Content.ReadAsStringAsync();
                     Console.WriteLine(responseString);
@@ -1026,12 +1116,12 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
                             var viewUrl = jsonResponse?.viewUrl ?? string.Empty;
                             if (!string.IsNullOrEmpty(viewUrl?.ToString()))
                             {
-                                viewUrl = _3DReconstructionServerUrl.TrimEnd('/') + viewUrl?.ToString();
+                                viewUrl = serverUrl.TrimEnd('/') + viewUrl?.ToString();
                             }
                             var downloadUrl = jsonResponse?.downloadUrl ?? string.Empty;
                             if (!string.IsNullOrEmpty(downloadUrl?.ToString()))
                             {
-                                downloadUrl = _3DReconstructionServerUrl.TrimEnd('/') + downloadUrl?.ToString();
+                                downloadUrl = serverUrl.TrimEnd('/') + downloadUrl?.ToString();
                             }
 
                             var updatedProject = project with
