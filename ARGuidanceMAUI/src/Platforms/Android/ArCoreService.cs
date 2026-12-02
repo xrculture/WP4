@@ -565,7 +565,7 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         }
         else if (action == "View 3D Model" && !string.IsNullOrEmpty(project.ViewUrl))
         {
-            await Launcher.OpenAsync(new Uri(project.ViewUrl));
+            await ViewModelAsync(project);
         }
         else if (action == "Download Model" && !string.IsNullOrEmpty(project.DownloadUrl))
         {
@@ -587,6 +587,125 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
             {
                 await DeleteProjectAsync(project);
             }
+        }
+    }
+
+    private async Task ViewModelAsync(ProjectInfo project)
+    {
+        try
+        {
+            var settings = await LoadServerSettingsAsync();
+            var serverUri = new Uri(settings.ServerUrl);
+            if (!Uri.TryCreate(project.ViewUrl, UriKind.Absolute, out var viewUri) ||
+                !IsSameOrigin(serverUri, viewUri) || !string.IsNullOrEmpty(viewUri.UserInfo))
+            {
+                throw new InvalidOperationException("The model view URL does not belong to the configured server. Check the server settings and refresh the project status.");
+            }
+
+            var cookies = new CookieContainer();
+            using (var handler = new HttpClientHandler { UseCookies = true, CookieContainer = cookies })
+            using (var client = new HttpClient(handler))
+            {
+                client.DefaultRequestHeaders.Add("X-XRCulture-Client", "AR Guidance");
+                if (!await LoginWithSavedSettingsAsync(client, settings)) return;
+            }
+
+            var cookieValues = cookies.GetCookies(serverUri).Cast<Cookie>()
+                .Select(c => $"{c.Name}={c.Value}; Path={(string.IsNullOrEmpty(c.Path) ? "/" : c.Path)}{(c.Secure ? "; Secure" : string.Empty)}{(c.HttpOnly ? "; HttpOnly" : string.Empty)}")
+                .ToList();
+            if (cookieValues.Count == 0)
+            {
+                throw new InvalidOperationException("The server did not create a login session.");
+            }
+
+            await MainThread.InvokeOnMainThreadAsync(() => ShowModelViewer(viewUri, serverUri, cookieValues));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Error opening model viewer.");
+            await ShowMessageAsync("View 3D Model", $"Could not open the viewer: {ex.Message}");
+        }
+    }
+
+    private static void ShowModelViewer(Uri viewUri, Uri serverUri, List<string> cookieValues)
+    {
+        var activity = Platform.CurrentActivity ?? throw new InvalidOperationException("No current activity is available.");
+
+        var cookieManager = global::Android.Webkit.CookieManager.Instance
+            ?? throw new InvalidOperationException("Cookie manager is not available.");
+        cookieManager.RemoveAllCookies(null);
+        cookieManager.SetAcceptCookie(true);
+        var origin = serverUri.GetLeftPart(UriPartial.Authority);
+        foreach (var cookie in cookieValues)
+        {
+            cookieManager.SetCookie(origin, cookie);
+        }
+        cookieManager.Flush();
+
+        var webView = new global::Android.Webkit.WebView(activity);
+        var webSettings = webView.Settings;
+        webSettings.JavaScriptEnabled = true;
+        webSettings.DomStorageEnabled = true;
+        webSettings.AllowFileAccess = false;
+        webSettings.AllowContentAccess = false;
+        webSettings.MixedContentMode = global::Android.Webkit.MixedContentHandling.NeverAllow;
+        webView.SetWebViewClient(new ModelViewerClient(serverUri));
+
+        var closeButton = new global::Android.Widget.Button(activity) { Text = "Close" };
+        var layout = new global::Android.Widget.LinearLayout(activity) { Orientation = global::Android.Widget.Orientation.Vertical };
+        layout.AddView(closeButton, new global::Android.Widget.LinearLayout.LayoutParams(
+            global::Android.Views.ViewGroup.LayoutParams.MatchParent, global::Android.Views.ViewGroup.LayoutParams.WrapContent));
+        layout.AddView(webView, new global::Android.Widget.LinearLayout.LayoutParams(
+            global::Android.Views.ViewGroup.LayoutParams.MatchParent, 0, 1f));
+
+        var dialog = new ModelViewerDialog(activity, webView);
+        dialog.SetContentView(layout);
+        closeButton.Click += (_, _) => dialog.Dismiss();
+        dialog.DismissEvent += (_, _) =>
+        {
+            webView.StopLoading();
+            webView.LoadUrl("about:blank");
+            webView.ClearCache(true);
+            global::Android.Webkit.CookieManager.Instance?.RemoveAllCookies(null);
+            global::Android.Webkit.CookieManager.Instance?.Flush();
+            webView.Destroy();
+        };
+        dialog.Show();
+        dialog.Window?.SetLayout(
+            global::Android.Views.ViewGroup.LayoutParams.MatchParent, global::Android.Views.ViewGroup.LayoutParams.MatchParent);
+        webView.LoadUrl(viewUri.AbsoluteUri);
+    }
+
+    private sealed class ModelViewerDialog : global::Android.App.Dialog
+    {
+        private readonly global::Android.Webkit.WebView _webView;
+
+        public ModelViewerDialog(Context context, global::Android.Webkit.WebView webView)
+            : base(context, global::Android.Resource.Style.ThemeBlackNoTitleBarFullScreen)
+        {
+            _webView = webView;
+        }
+
+        public override void OnBackPressed()
+        {
+            if (_webView.CanGoBack()) _webView.GoBack();
+            else Dismiss();
+        }
+    }
+
+    private sealed class ModelViewerClient : global::Android.Webkit.WebViewClient
+    {
+        private readonly Uri _serverUri;
+
+        public ModelViewerClient(Uri serverUri)
+        {
+            _serverUri = serverUri;
+        }
+
+        public override bool ShouldOverrideUrlLoading(global::Android.Webkit.WebView? view, global::Android.Webkit.IWebResourceRequest? request)
+        {
+            var url = request?.Url?.ToString();
+            return url == null || !Uri.TryCreate(url, UriKind.Absolute, out var target) || !IsSameOrigin(_serverUri, target);
         }
     }
 
