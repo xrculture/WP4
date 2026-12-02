@@ -1736,7 +1736,6 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
         CurrentProjectFolder = string.Empty;
         _accumCentroid = new float[3];
         _centroidCount = 0;
-        _currentPose = null;
         _currentYaw = 0f;
         _featuresCount = 0;
         _poses = new();
