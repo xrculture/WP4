@@ -272,21 +272,43 @@ public class ArCoreService : Java.Lang.Object, IArPlatformService, GLSurfaceView
     private static Task<string?> ShowPasswordPromptAsync(string password)
     {
         var activity = Platform.CurrentActivity ?? throw new InvalidOperationException("No current activity is available.");
-        var input = new global::Android.Widget.EditText(activity)
+        var input = new global::AndroidX.AppCompat.Widget.AppCompatEditText(activity)
         {
             InputType = global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationPassword,
             Text = password,
-            Hint = "Password"
+            Hint = "Password",
+            ImeOptions = global::Android.Views.InputMethods.ImeAction.Done
         };
-        var completion = new TaskCompletionSource<string?>();
-        var dialog = new global::Android.App.AlertDialog.Builder(activity)
+        input.SetSingleLine(true);
+        var margin = (int)(22 * activity.Resources!.DisplayMetrics!.Density);
+        var container = new global::Android.Widget.FrameLayout(activity);
+        container.AddView(input, new global::Android.Widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
+        {
+            LeftMargin = margin,
+            RightMargin = margin
+        });
+
+        var completion = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialog = new global::AndroidX.AppCompat.App.AlertDialog.Builder(activity)
             .SetTitle("Server password")
-            .SetView(input)
+            .SetView(container)
             .SetPositiveButton("OK", (_, _) => completion.TrySetResult(input.Text ?? string.Empty))
             .SetNegativeButton("Cancel", (_, _) => completion.TrySetResult(null))
             .Create();
+        input.EditorAction += (_, args) =>
+        {
+            if (args.ActionId == global::Android.Views.InputMethods.ImeAction.Done)
+            {
+                completion.TrySetResult(input.Text ?? string.Empty);
+                dialog.Dismiss();
+                args.Handled = true;
+            }
+        };
         dialog.DismissEvent += (_, _) => completion.TrySetResult(null);
+        dialog.Window?.SetSoftInputMode(SoftInput.AdjustResize | SoftInput.StateVisible);
         dialog.Show();
+        input.RequestFocus();
         return completion.Task;
     }
 
